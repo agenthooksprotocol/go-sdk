@@ -4,7 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -14,308 +14,189 @@ import (
 	"github.com/agenthooksprotocol/go-sdk/internal/authutil"
 )
 
-type metadata struct {
-	Issuer                string   `json:"issuer"`
-	AuthorizationEndpoint string   `json:"authorization_endpoint"`
-	TokenEndpoint         string   `json:"token_endpoint"`
-	GrantTypes            []string `json:"grant_types_supported"`
-	ChallengeMethods      []string `json:"code_challenge_methods_supported"`
-	TokenAuthMethods      []string `json:"token_endpoint_auth_methods_supported"`
-	ResponseIssuer        bool     `json:"authorization_response_iss_parameter_supported"`
-	RegistrationEndpoint  string   `json:"registration_endpoint"`
-	CIMDSupported         jsonTrue `json:"client_id_metadata_document_supported"`
-}
+const maxMetadataBytes = 1 << 20
 
-// jsonTrue is set only by the JSON literal true; any other value is false.
-type jsonTrue bool
-
-func (t *jsonTrue) UnmarshalJSON(raw []byte) error {
-	*t = jsonTrue(string(bytes.TrimSpace(raw)) == "true")
-	return nil
-}
-
-type protectedResource struct {
-	Resource             string   `json:"resource"`
-	AuthorizationServers []string `json:"authorization_servers"`
-	BearerMethods        []string `json:"bearer_methods_supported"`
-}
-
-const discoveryLimit = 1 << 20
-
-var errDiscovery = errors.New("oauth discovery failed")
-
-// discover selects the client for a request: protected-resource discovery
-// (skipped for an explicit OAuth preset), then host client selection. It
-// fetches no issuer metadata, so the caller decides the scope ceiling first.
-func (p *Provider) discover(ctx context.Context, request auth.Request, challenge string) (ClientConfig, error) {
-	target, err := auth.NormalizeTarget(request)
+// DiscoverProtectedResourceMetadata fetches RFC 9728 Protected Resource Metadata.
+// If resourceMetadataURL is non-empty (from a WWW-Authenticate header), it is
+// tried first; otherwise well-known URLs derived from resourceURL are probed in
+// RFC 9728 priority order (path-specific, then origin root).
+func DiscoverProtectedResourceMetadata(ctx context.Context, client *http.Client, resourceURL, resourceMetadataURL string, allowLocalHTTP bool) (*auth.ProtectedResourceMetadata, error) {
+	if client == nil {
+		client = http.DefaultClient
+	}
+	candidates, err := protectedResourceMetadataURLs(resourceURL, resourceMetadataURL, allowLocalHTTP)
 	if err != nil {
-		return ClientConfig{}, err
+		return nil, err
 	}
-	if target.Kind() == auth.BindingBearer || !discoveryHTTPS(request.Destination) {
-		return ClientConfig{}, fail(auth.CodeUnsupportedBinding)
-	}
-	preset, explicit := target.OAuth()
-	var resource protectedResource
-	if explicit {
-		// An explicit OAuth preset already selects resource and issuer. Never
-		// let a challenge replace that identity with an advertised one.
-		resource = protectedResource{Resource: preset.Resource, AuthorizationServers: []string{preset.Issuer}}
-	} else {
-		// An unusable hint (or an unparseable challenge, which decide
-		// refuses) falls back to the default locations.
-		hint, err := resourceMetadataHint(challenge)
-		if err != nil {
-			hint = ""
-		}
-		candidates := []string{hint}
-		if hint == "" {
-			candidates = discoveryLocations(request.Destination, "oauth-protected-resource", false)
-		}
-		found := false
-		for index, location := range candidates {
-			var candidate protectedResource
-			ok, err := fetchDiscovery(ctx, &p.client, func(ctx context.Context, raw string) error { return p.check(ctx, raw, Metadata) }, location, &candidate)
-			if err != nil {
-				return ClientConfig{}, safe(ctx, err, auth.CodeDiscoveryFailed)
-			}
-			if !ok {
-				continue
-			}
-			expected := request.Destination
-			if hint == "" && index > 0 {
-				endpoint, _ := url.Parse(request.Destination)
-				expected = endpoint.Scheme + "://" + endpoint.Host
-			}
-			// RFC 9728 section 3.3 requires IDENTICAL source identifiers,
-			// independently of coverage and the host's trust decision.
-			if candidate.Resource != expected {
-				return ClientConfig{}, fail(auth.CodeDiscoveryFailed)
-			}
-			resource = candidate
-			found = true
-			break
-		}
-		if !found {
-			return ClientConfig{}, fail(auth.CodeDiscoveryFailed)
-		}
-	}
-	if !resourceCovers(resource.Resource, request.Destination) || len(resource.AuthorizationServers) == 0 {
-		return ClientConfig{}, fail(auth.CodeDiscoveryFailed)
-	}
-	if resource.BearerMethods != nil && !contains(resource.BearerMethods, "header") {
-		return ClientConfig{}, fail(auth.CodeUnsupportedBinding)
-	}
-	for _, issuer := range resource.AuthorizationServers {
-		if !discoveryIssuer(issuer) {
-			return ClientConfig{}, fail(auth.CodeDiscoveryFailed)
-		}
-	}
-	issuers := append([]string(nil), resource.AuthorizationServers...)
-	if explicit {
-		issuers = []string{preset.Issuer}
-	}
-	config, err := p.options.SelectClient(ctx, cloneRequest(request), append([]string(nil), issuers...), resource.Resource)
-	if err != nil {
-		return ClientConfig{}, safe(ctx, err, auth.CodeUntrustedDestination)
-	}
-	config = cloneConfig(config)
-	if !validConfig(config) || config.Resource != resource.Resource || !contains(issuers, config.Issuer) {
-		return ClientConfig{}, fail(auth.CodeInvalidConfiguration)
-	}
-	if explicit && (config.Issuer != preset.Issuer || config.ClientID != preset.ClientID || config.Flow != preset.Flow) {
-		// Preset scopes are checked by decide.
-		return ClientConfig{}, fail(auth.CodeInvalidConfiguration)
-	}
-	return config, nil
-}
-
-// resolveMetadata refreshes issuer capabilities without revisiting trusted PRM.
-func (p *Provider) resolveMetadata(ctx context.Context, config ClientConfig) (ClientConfig, metadata, error) {
-	policy := func(ctx context.Context, raw string) error { return p.check(ctx, raw, Metadata) }
-	locations := discoveryLocations(config.Issuer, "oauth-authorization-server", false)[:1]
-	locations = appendUniqueDiscovery(locations, discoveryLocations(config.Issuer, "openid-configuration", false)[0])
-	locations = appendUniqueDiscovery(locations, discoveryLocations(config.Issuer, "openid-configuration", true)[0])
-	for _, location := range locations {
-		var m metadata
-		ok, err := fetchDiscovery(ctx, &p.client, policy, location, &m)
-		if err != nil {
-			// A host destination refusal keeps its code (without scopes), as for
-			// protected-resource metadata; a fetch or validation failure is
-			// discovery_failed.
-			return ClientConfig{}, metadata{}, safe(ctx, err, auth.CodeDiscoveryFailed)
-		}
-		if !ok {
+	var lastErr error
+	for _, candidate := range candidates {
+		var meta auth.ProtectedResourceMetadata
+		if err := fetchJSON(ctx, client, candidate, &meta); err != nil {
+			lastErr = err
 			continue
 		}
-		if m.Issuer != config.Issuer || !discoveryHTTPS(m.TokenEndpoint) {
-			return ClientConfig{}, metadata{}, fail(auth.CodeDiscoveryFailed)
+		if len(meta.AuthorizationServers) == 0 {
+			lastErr = fmt.Errorf("oauth: protected resource metadata at %s missing authorization_servers", candidate)
+			continue
 		}
-		if config.Flow == "authorization_code_pkce" && (!discoveryHTTPS(m.AuthorizationEndpoint) || !contains(m.ChallengeMethods, "S256")) {
-			return ClientConfig{}, metadata{}, fail(auth.CodeUnsupportedBinding)
+		if meta.Resource != "" && resourceURL != "" && !resourceMatches(meta.Resource, resourceURL) {
+			lastErr = fmt.Errorf("oauth: protected resource metadata resource %q does not match %q", meta.Resource, resourceURL)
+			continue
 		}
-		// Client credentials must be explicitly advertised for unattended use.
-		if config.Flow == "client_credentials" && !contains(m.GrantTypes, "client_credentials") {
-			return ClientConfig{}, metadata{}, fail(auth.CodeUnsupportedBinding)
-		}
-		// A client still to be selected (CIMD or DCR) gets its method then.
-		if config.ClientID != "" {
-			method, err := tokenMethod(config, m)
-			if err != nil {
-				return ClientConfig{}, metadata{}, err
-			}
-			config.TokenAuthMethod = method
-		}
-		if err := p.check(ctx, m.TokenEndpoint, TokenEndpoint); err != nil {
-			return ClientConfig{}, metadata{}, err
-		}
-		if m.AuthorizationEndpoint != "" {
-			if err := p.check(ctx, m.AuthorizationEndpoint, Authorization); err != nil {
-				return ClientConfig{}, metadata{}, err
-			}
-		}
-		return config, m, nil
+		return &meta, nil
 	}
-	return ClientConfig{}, metadata{}, fail(auth.CodeDiscoveryFailed)
+	if lastErr == nil {
+		lastErr = fmt.Errorf("oauth: no protected resource metadata URL available")
+	}
+	return nil, lastErr
 }
 
-// tokenMethod selects a supported token-endpoint authentication method for
-// the current client secret from issuer metadata.
-func tokenMethod(config ClientConfig, m metadata) (string, error) {
-	methods := m.TokenAuthMethods
-	if methods == nil {
-		methods = []string{"client_secret_basic"}
+// DiscoverAuthorizationServerMetadata fetches RFC 8414 / OIDC Authorization
+// Server Metadata using the MCP 2025-11-25 discovery fallback order.
+func DiscoverAuthorizationServerMetadata(ctx context.Context, client *http.Client, issuerURL string, allowLocalHTTP bool) (*AuthorizationServerMetadata, error) {
+	if client == nil {
+		client = http.DefaultClient
 	}
-	method := config.TokenAuthMethod
-	if method == "" {
-		if config.ClientSecret == "" {
-			method = "none"
-		} else if contains(methods, "client_secret_post") {
-			method = "client_secret_post"
-		} else {
-			method = "client_secret_basic"
-		}
-	}
-	if !contains(methods, method) || (method != "none" && method != "client_secret_post" && method != "client_secret_basic") || (method == "none" && config.ClientSecret != "") || (method != "none" && config.ClientSecret == "") {
-		return "", fail(auth.CodeUnsupportedBinding)
-	}
-	return method, nil
-}
-
-func resourceCovers(resource, endpoint string) bool {
-	if !discoveryHTTPS(resource) || !discoveryHTTPS(endpoint) {
-		return false
-	}
-	base, _ := url.Parse(resource)
-	target, _ := url.Parse(endpoint)
-	if base.Scheme != target.Scheme || base.Host != target.Host {
-		return false
-	}
-	if base.RawQuery != "" || base.ForceQuery {
-		return resource == endpoint
-	}
-	path := strings.TrimSuffix(base.EscapedPath(), "/")
-	return target.EscapedPath() == path || strings.HasPrefix(target.EscapedPath(), path+"/")
-}
-
-func discoveryHTTPS(raw string) bool { return authutil.ValidURL(raw, false) }
-
-func discoveryIssuer(raw string) bool {
-	if !discoveryHTTPS(raw) {
-		return false
-	}
-	u, _ := url.Parse(raw)
-	return u.RawQuery == "" && !u.ForceQuery
-}
-
-func appendUniqueDiscovery(values []string, value string) []string {
-	for _, existing := range values {
-		if existing == value {
-			return values
-		}
-	}
-	return append(values, value)
-}
-
-// Preserve the source identifier, including escaped paths and query, for RFC 9728.
-func discoveryLocations(raw, name string, appendPath bool) []string {
-	u, _ := url.Parse(raw)
-	base := u.Scheme + "://" + u.Host
-	path := u.EscapedPath()
-	if path == "/" {
-		path = ""
-	}
-	// RFC 8414 AS lookup removes a terminating issuer slash; RFC 9728
-	// protected-resource lookup preserves the resource source identifier.
-	if name != "oauth-protected-resource" {
-		path = strings.TrimRight(path, "/")
-	}
-	query := ""
-	if u.RawQuery != "" || u.ForceQuery {
-		query = "?" + u.RawQuery
-	}
-	first := base + "/.well-known/" + name + path + query
-	if appendPath {
-		first = base + strings.TrimSuffix(path, "/") + "/.well-known/" + name + query
-	}
-	return appendUniqueDiscovery([]string{first}, base+"/.well-known/"+name)
-}
-
-// Missing documents permit the next standardized location. Redirects, policy
-// rejection, and invalid documents fail closed rather than masking errors.
-func fetchDiscovery(ctx context.Context, client *http.Client, policy func(context.Context, string) error, location string, result any) (bool, error) {
-	if ctx.Err() != nil || !discoveryHTTPS(location) {
-		return false, errDiscovery
-	}
-	if err := policy(ctx, location); err != nil {
-		return false, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, location, nil)
+	candidates, err := authorizationServerMetadataURLs(issuerURL, allowLocalHTTP)
 	if err != nil {
-		return false, errDiscovery
+		return nil, err
+	}
+	var lastErr error
+	for _, candidate := range candidates {
+		var meta AuthorizationServerMetadata
+		if err := fetchJSON(ctx, client, candidate, &meta); err != nil {
+			lastErr = err
+			continue
+		}
+		if meta.Issuer == "" || strings.TrimRight(meta.Issuer, "/") != strings.TrimRight(issuerURL, "/") {
+			lastErr = fmt.Errorf("oauth: authorization server issuer %q does not match %q", meta.Issuer, issuerURL)
+			continue
+		}
+		if !authutil.ValidURL(meta.TokenEndpoint, allowLocalHTTP) {
+			lastErr = fmt.Errorf("oauth: authorization server metadata missing valid token_endpoint")
+			continue
+		}
+		return &meta, nil
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("oauth: no authorization server metadata URL available")
+	}
+	return nil, lastErr
+}
+
+// RegisterClient performs RFC 7591 Dynamic Client Registration.
+func RegisterClient(ctx context.Context, client *http.Client, registrationEndpoint string, metadata *ClientMetadata, allowLocalHTTP bool) (*ClientInfo, error) {
+	if client == nil {
+		client = http.DefaultClient
+	}
+	if !authutil.ValidURL(registrationEndpoint, allowLocalHTTP) {
+		return nil, fmt.Errorf("oauth: invalid registration endpoint %q", registrationEndpoint)
+	}
+	if metadata == nil {
+		return nil, fmt.Errorf("oauth: client metadata required for dynamic registration")
+	}
+	payload, err := json.Marshal(metadata)
+	if err != nil {
+		return nil, fmt.Errorf("oauth: marshal client metadata: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, registrationEndpoint, bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxMetadataBytes))
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("oauth: dynamic client registration failed with status %d", resp.StatusCode)
+	}
+	var info ClientInfo
+	if err := json.Unmarshal(body, &info); err != nil {
+		return nil, fmt.Errorf("oauth: decode client registration response: %w", err)
+	}
+	if info.ClientID == "" {
+		return nil, fmt.Errorf("oauth: dynamic client registration returned empty client_id")
+	}
+	return &info, nil
+}
+
+func protectedResourceMetadataURLs(resourceURL, explicitURL string, allowLocalHTTP bool) ([]string, error) {
+	var urls []string
+	if explicitURL != "" {
+		if !authutil.ValidURL(explicitURL, allowLocalHTTP) {
+			return nil, fmt.Errorf("oauth: invalid resource_metadata URL %q", explicitURL)
+		}
+		urls = append(urls, explicitURL)
+	}
+	if resourceURL != "" {
+		if !authutil.ValidURL(resourceURL, allowLocalHTTP) {
+			return nil, fmt.Errorf("oauth: invalid resource URL %q", resourceURL)
+		}
+		u, _ := url.Parse(resourceURL)
+		origin := u.Scheme + "://" + u.Host
+		path := strings.TrimRight(u.EscapedPath(), "/")
+		if path != "" {
+			urls = append(urls, origin+"/.well-known/oauth-protected-resource"+path)
+		}
+		urls = append(urls, origin+"/.well-known/oauth-protected-resource")
+	}
+	return urls, nil
+}
+
+func authorizationServerMetadataURLs(issuerURL string, allowLocalHTTP bool) ([]string, error) {
+	if !authutil.ValidURL(issuerURL, allowLocalHTTP) {
+		return nil, fmt.Errorf("oauth: invalid issuer URL %q", issuerURL)
+	}
+	u, _ := url.Parse(issuerURL)
+	origin := u.Scheme + "://" + u.Host
+	path := strings.TrimRight(u.EscapedPath(), "/")
+	if path != "" {
+		return []string{
+			origin + "/.well-known/oauth-authorization-server" + path,
+			origin + "/.well-known/openid-configuration" + path,
+			origin + path + "/.well-known/openid-configuration",
+		}, nil
+	}
+	return []string{
+		origin + "/.well-known/oauth-authorization-server",
+		origin + "/.well-known/openid-configuration",
+	}, nil
+}
+
+func fetchJSON(ctx context.Context, client *http.Client, targetURL string, out any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return err
 	}
 	req.Header.Set("Accept", "application/json")
 	resp, err := client.Do(req)
 	if err != nil {
-		return false, errDiscovery
+		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusGone {
-		return false, nil
-	}
 	if resp.StatusCode != http.StatusOK {
-		return false, errDiscovery
+		return fmt.Errorf("oauth: GET %s returned status %d", targetURL, resp.StatusCode)
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, discoveryLimit+1))
-	if err != nil || len(body) > discoveryLimit || json.Unmarshal(body, result) != nil {
-		return false, errDiscovery
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxMetadataBytes))
+	if err != nil {
+		return err
 	}
-	return true, nil
+	if err := json.Unmarshal(body, out); err != nil {
+		return fmt.Errorf("oauth: decode JSON from %s: %w", targetURL, err)
+	}
+	return nil
 }
 
-// Parse auth-params rather than splitting on commas: quoted realms may contain
-// commas, escaped quotes, or text resembling another authentication scheme.
-func resourceMetadataHint(header string) (string, error) {
-	return bearerParameter(header, "resource_metadata")
-}
-func bearerParameter(header, parameter string) (string, error) {
-	challenges, ok := authutil.ParseWWWAuthenticate(header)
-	if !ok {
-		return "", errDiscovery
-	}
-	value, seen := "", false
-	for _, challenge := range challenges {
-		if !strings.EqualFold(challenge.Scheme, "Bearer") {
-			continue
-		}
-		candidate, present := challenge.Params[parameter]
-		if !present {
-			continue
-		}
-		if seen || (parameter == "resource_metadata" && !discoveryHTTPS(candidate)) || (parameter == "scope" && candidate == "") {
-			return "", errDiscovery
-		}
-		value, seen = candidate, true
-	}
-	return value, nil
+// resourceMatches checks RFC 9728 §3.3 / MCP resource prefix matching.
+func resourceMatches(metadataResource, targetURL string) bool {
+	m := strings.TrimRight(authutil.NormalizeEndpoint(metadataResource), "/")
+	t := strings.TrimRight(authutil.NormalizeEndpoint(targetURL), "/")
+	return t == m || strings.HasPrefix(t, m+"/")
 }

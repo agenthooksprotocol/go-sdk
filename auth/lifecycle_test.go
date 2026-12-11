@@ -2,37 +2,33 @@ package auth
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
-	"os"
 	"strings"
 	"testing"
 
 	"github.com/agenthooksprotocol/go-sdk/internal/authutil"
 )
 
-func TestRecoveryContractVectors(t *testing.T) {
-	data, err := os.ReadFile("oauth/testdata/sdk-auth-lifecycle.json")
-	if err != nil {
-		t.Fatal(err)
+func TestRecoveryContract(t *testing.T) {
+	cases := []struct {
+		code     Code
+		recovery Recovery
+	}{
+		{CodeInvalidConfiguration, RecoveryConfigure},
+		{CodeUnsupportedBinding, RecoveryConfigure},
+		{CodeCredentialUnavailable, RecoveryConfigure},
+		{CodeUntrustedDestination, RecoveryConfigure},
+		{CodeInteractionRequired, RecoveryLogin},
+		{CodeRefreshRejected, RecoveryLogin},
+		{CodeAccessDenied, RecoveryNone},
+		{CodeDiscoveryFailed, RecoveryRetry},
+		{CodeProviderFailed, RecoveryRetry},
 	}
-	var vectors struct {
-		Recovery []struct {
-			Code     Code     `json:"code"`
-			Recovery Recovery `json:"recovery"`
-		} `json:"recovery"`
-	}
-	if err := json.Unmarshal(data, &vectors); err != nil {
-		t.Fatal(err)
-	}
-	if len(vectors.Recovery) != 9 {
-		t.Fatalf("expected nine recovery vectors, got %d", len(vectors.Recovery))
-	}
-	for _, v := range vectors.Recovery {
-		if got := (&Error{Code: v.Code}).Recovery(); got != v.Recovery {
-			t.Errorf("%s: got %s, want %s", v.Code, got, v.Recovery)
+	for _, tc := range cases {
+		if got := (&Error{Code: tc.code}).Recovery(); got != tc.recovery {
+			t.Errorf("%s: got %s, want %s", tc.code, got, tc.recovery)
 		}
 	}
 	if got := (&Error{Code: Code("secret")}).Recovery(); got != RecoveryRetry {
