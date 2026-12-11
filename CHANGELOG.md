@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.16.0](https://github.com/agenthooksprotocol/go-sdk/compare/v0.15.0...v0.16.0) (2026-12-11)
+
+
+### ⚠ BREAKING CHANGES
+
+* **oauth:** align client and server OAuth with MCP SDK ([#60](https://github.com/agenthooksprotocol/go-sdk/issues/60))
+
+### Features
+
+* **oauth:** align client and server OAuth with MCP SDK ([#60](https://github.com/agenthooksprotocol/go-sdk/issues/60)) ([7fd78bc](https://github.com/agenthooksprotocol/go-sdk/commit/7fd78bc89adc43010bc1f89738e21ff600846b93))
+
 ## [0.15.0](https://github.com/agenthooksprotocol/go-sdk/compare/v0.14.0...v0.15.0) (2026-11-22)
 
 
