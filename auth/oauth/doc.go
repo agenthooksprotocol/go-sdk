@@ -1,7 +1,9 @@
-// Package oauth provides optional managed PKCE and client-credentials
-// authentication for AHP registration transports. It reuses golang.org/x/oauth2
-// grant mechanics with protected-resource discovery and resource-bound refresh.
-// Hosts supply trusted network policy, identity/token validation and coordinated
-// storage, and explicitly control consent through Prepare, Complete and Cancel.
-// The package starts no browser, listener, worker or default credential store.
+// Package oauth implements MCP 2025-11-25 aligned OAuth 2.1 client support
+// on top of golang.org/x/oauth2.
+//
+// It provides RFC 9728 Protected Resource Metadata discovery, RFC 8414 / OIDC
+// Authorization Server Metadata discovery, pre-registered / Client ID Metadata
+// Document (CIMD) / RFC 7591 Dynamic Client Registration selection, PKCE S256
+// authorization code and client_credentials grants, RFC 8707 resource
+// indicators, token refresh, and 403 insufficient_scope step-up.
 package oauth

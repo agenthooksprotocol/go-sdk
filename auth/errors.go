@@ -1,12 +1,41 @@
 package auth
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"slices"
 
 	"github.com/agenthooksprotocol/go-sdk/internal/authutil"
 )
+
+// Operation identifies the independently authorized use of a credential.
+type Operation string
+
+const (
+	Event  Operation = "event"
+	Upload Operation = "upload"
+)
+
+var (
+	ErrConfig       = errors.New("auth: invalid configuration")
+	ErrScope        = errors.New("auth: request outside authorized scope")
+	ErrCredential   = errors.New("auth: credential unavailable or unauthorized")
+	ErrTransport    = errors.New("auth: transport failed")
+	ErrInvalidToken = errors.New("invalid token")
+)
+
+// redactError preserves only known safe cancellation identities. In particular,
+// context.Cause and the original error chain may contain credential material.
+func redactError(kind, err error) error {
+	result := kind
+	for _, safe := range []error{context.Canceled, context.DeadlineExceeded} {
+		if errors.Is(err, safe) {
+			result = errors.Join(result, safe)
+		}
+	}
+	return result
+}
 
 // Code is a stable, secret-free operational classification, not a wire value.
 type Code string
