@@ -325,10 +325,10 @@ func TestEndToEndPKCERefreshAndStepUp(t *testing.T) {
 
 	store := oauth.NewInMemoryTokenStore()
 	client := oauth.NewClient(oauth.Options{
-		Store:          store,
-		ClientID:       "pre-registered-app",
-		RedirectURL:    "http://127.0.0.1:8765/callback",
-		AllowLocalHTTP: true,
+		Store:                 store,
+		ClientID:              "pre-registered-app",
+		RedirectURL:           "http://127.0.0.1:8765/callback",
+		AllowPrivateAddresses: true,
 		Authorize: func(_ context.Context, authURL string) (string, string, error) {
 			return followAuthorizeRedirect(t, authURL)
 		},
@@ -413,9 +413,9 @@ func TestCIMDAndDCRAndClientCredentials(t *testing.T) {
 
 		const cimdURL = "https://client.example.com/oauth-client.json"
 		client := oauth.NewClient(oauth.Options{
-			ClientMetadataURL: cimdURL,
-			RedirectURL:       "http://localhost:9000/cb",
-			AllowLocalHTTP:    true,
+			ClientMetadataURL:     cimdURL,
+			RedirectURL:           "http://localhost:9000/cb",
+			AllowPrivateAddresses: true,
 			Authorize: func(_ context.Context, authURL string) (string, string, error) {
 				return followAuthorizeRedirect(t, authURL)
 			},
@@ -455,10 +455,10 @@ func TestCIMDAndDCRAndClientCredentials(t *testing.T) {
 
 		store := oauth.NewInMemoryTokenStore()
 		client := oauth.NewClient(oauth.Options{
-			Store:          store,
-			RedirectURL:    "http://[::1]:9000/cb",
-			ClientMetadata: &oauth.ClientMetadata{ClientName: "AHP Go Test"},
-			AllowLocalHTTP: true,
+			Store:                 store,
+			RedirectURL:           "http://[::1]:9000/cb",
+			ClientMetadata:        &oauth.ClientMetadata{ClientName: "AHP Go Test"},
+			AllowPrivateAddresses: true,
 			Authorize: func(_ context.Context, authURL string) (string, string, error) {
 				return followAuthorizeRedirect(t, authURL)
 			},
@@ -504,11 +504,11 @@ func TestCIMDAndDCRAndClientCredentials(t *testing.T) {
 		defer rs.Close()
 
 		client := oauth.NewClient(oauth.Options{
-			GrantType:      oauth.GrantTypeClientCredentials,
-			ClientID:       "m2m-client",
-			ClientSecret:   "m2m-secret",
-			Scopes:         []string{"hooks:emit"},
-			AllowLocalHTTP: true,
+			GrantType:             oauth.GrantTypeClientCredentials,
+			ClientID:              "m2m-client",
+			ClientSecret:          "m2m-secret",
+			Scopes:                []string{"hooks:emit"},
+			AllowPrivateAddresses: true,
 		})
 		resp, err := client.Get(rs.URL + "/api")
 		if err != nil {

@@ -20,11 +20,12 @@ const maxMetadataBytes = 1 << 20
 // If resourceMetadataURL is non-empty (from a WWW-Authenticate header), it is
 // tried first; otherwise well-known URLs derived from resourceURL are probed in
 // RFC 9728 priority order (path-specific, then origin root).
-func DiscoverProtectedResourceMetadata(ctx context.Context, client *http.Client, resourceURL, resourceMetadataURL string, allowLocalHTTP bool) (*auth.ProtectedResourceMetadata, error) {
-	if client == nil {
-		client = http.DefaultClient
-	}
-	candidates, err := protectedResourceMetadataURLs(resourceURL, resourceMetadataURL, allowLocalHTTP)
+//
+// Unless allowPrivate is true, endpoint URLs are checked with ValidateEndpointURL
+// to block non-HTTPS and private/local/link-local addresses.
+func DiscoverProtectedResourceMetadata(ctx context.Context, client *http.Client, resourceURL, resourceMetadataURL string, allowPrivate bool) (*auth.ProtectedResourceMetadata, error) {
+	client = guardedHTTPClient(client, allowPrivate)
+	candidates, err := protectedResourceMetadataURLs(resourceURL, resourceMetadataURL, allowPrivate)
 	if err != nil {
 		return nil, err
 	}
@@ -53,11 +54,12 @@ func DiscoverProtectedResourceMetadata(ctx context.Context, client *http.Client,
 
 // DiscoverAuthorizationServerMetadata fetches RFC 8414 / OIDC Authorization
 // Server Metadata using the MCP 2025-11-25 discovery fallback order.
-func DiscoverAuthorizationServerMetadata(ctx context.Context, client *http.Client, issuerURL string, allowLocalHTTP bool) (*AuthorizationServerMetadata, error) {
-	if client == nil {
-		client = http.DefaultClient
-	}
-	candidates, err := authorizationServerMetadataURLs(issuerURL, allowLocalHTTP)
+//
+// Unless allowPrivate is true, issuerURL and the discovered token_endpoint are
+// checked with ValidateEndpointURL to block non-HTTPS and private/local addresses.
+func DiscoverAuthorizationServerMetadata(ctx context.Context, client *http.Client, issuerURL string, allowPrivate bool) (*AuthorizationServerMetadata, error) {
+	client = guardedHTTPClient(client, allowPrivate)
+	candidates, err := authorizationServerMetadataURLs(issuerURL, allowPrivate)
 	if err != nil {
 		return nil, err
 	}
@@ -72,8 +74,8 @@ func DiscoverAuthorizationServerMetadata(ctx context.Context, client *http.Clien
 			lastErr = fmt.Errorf("oauth: authorization server issuer %q does not match %q", meta.Issuer, issuerURL)
 			continue
 		}
-		if !authutil.ValidURL(meta.TokenEndpoint, allowLocalHTTP) {
-			lastErr = fmt.Errorf("oauth: authorization server metadata missing valid token_endpoint")
+		if err := ValidateEndpointURL(meta.TokenEndpoint, allowPrivate); err != nil {
+			lastErr = fmt.Errorf("oauth: authorization server metadata missing valid token_endpoint: %w", err)
 			continue
 		}
 		return &meta, nil
@@ -85,12 +87,11 @@ func DiscoverAuthorizationServerMetadata(ctx context.Context, client *http.Clien
 }
 
 // RegisterClient performs RFC 7591 Dynamic Client Registration.
-func RegisterClient(ctx context.Context, client *http.Client, registrationEndpoint string, metadata *ClientMetadata, allowLocalHTTP bool) (*ClientInfo, error) {
-	if client == nil {
-		client = http.DefaultClient
-	}
-	if !authutil.ValidURL(registrationEndpoint, allowLocalHTTP) {
-		return nil, fmt.Errorf("oauth: invalid registration endpoint %q", registrationEndpoint)
+// Unless allowPrivate is true, registrationEndpoint is checked with ValidateEndpointURL.
+func RegisterClient(ctx context.Context, client *http.Client, registrationEndpoint string, metadata *ClientMetadata, allowPrivate bool) (*ClientInfo, error) {
+	client = guardedHTTPClient(client, allowPrivate)
+	if err := ValidateEndpointURL(registrationEndpoint, allowPrivate); err != nil {
+		return nil, fmt.Errorf("oauth: invalid registration endpoint: %w", err)
 	}
 	if metadata == nil {
 		return nil, fmt.Errorf("oauth: client metadata required for dynamic registration")
@@ -127,17 +128,17 @@ func RegisterClient(ctx context.Context, client *http.Client, registrationEndpoi
 	return &info, nil
 }
 
-func protectedResourceMetadataURLs(resourceURL, explicitURL string, allowLocalHTTP bool) ([]string, error) {
+func protectedResourceMetadataURLs(resourceURL, explicitURL string, allowPrivate bool) ([]string, error) {
 	var urls []string
 	if explicitURL != "" {
-		if !authutil.ValidURL(explicitURL, allowLocalHTTP) {
-			return nil, fmt.Errorf("oauth: invalid resource_metadata URL %q", explicitURL)
+		if err := ValidateEndpointURL(explicitURL, allowPrivate); err != nil {
+			return nil, fmt.Errorf("oauth: invalid resource_metadata URL: %w", err)
 		}
 		urls = append(urls, explicitURL)
 	}
 	if resourceURL != "" {
-		if !authutil.ValidURL(resourceURL, allowLocalHTTP) {
-			return nil, fmt.Errorf("oauth: invalid resource URL %q", resourceURL)
+		if err := ValidateEndpointURL(resourceURL, allowPrivate); err != nil {
+			return nil, fmt.Errorf("oauth: invalid resource URL: %w", err)
 		}
 		u, _ := url.Parse(resourceURL)
 		origin := u.Scheme + "://" + u.Host
@@ -150,9 +151,9 @@ func protectedResourceMetadataURLs(resourceURL, explicitURL string, allowLocalHT
 	return urls, nil
 }
 
-func authorizationServerMetadataURLs(issuerURL string, allowLocalHTTP bool) ([]string, error) {
-	if !authutil.ValidURL(issuerURL, allowLocalHTTP) {
-		return nil, fmt.Errorf("oauth: invalid issuer URL %q", issuerURL)
+func authorizationServerMetadataURLs(issuerURL string, allowPrivate bool) ([]string, error) {
+	if err := ValidateEndpointURL(issuerURL, allowPrivate); err != nil {
+		return nil, fmt.Errorf("oauth: invalid issuer URL: %w", err)
 	}
 	u, _ := url.Parse(issuerURL)
 	origin := u.Scheme + "://" + u.Host
