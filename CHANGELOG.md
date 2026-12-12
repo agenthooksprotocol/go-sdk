@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.17.0](https://github.com/agenthooksprotocol/go-sdk/compare/v0.16.0...v0.17.0) (2026-12-12)
+
+
+### Features
+
+* **oauth:** add private_key_jwt, workload identity grants, and SSRF guard ([#62](https://github.com/agenthooksprotocol/go-sdk/issues/62)) ([1a51241](https://github.com/agenthooksprotocol/go-sdk/commit/1a51241786934370db7565060e11c2644442737f))
+
 ## [0.16.0](https://github.com/agenthooksprotocol/go-sdk/compare/v0.15.0...v0.16.0) (2026-12-11)
 
 
