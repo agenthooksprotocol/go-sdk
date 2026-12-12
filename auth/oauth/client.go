@@ -40,6 +40,11 @@ type Options struct {
 	ClientID     string
 	ClientSecret string
 
+	// ClientAuth optionally overrides token endpoint client authentication
+	// (e.g. *PrivateKeyJWT for RFC 7523 private_key_jwt, ClientSecretBasic,
+	// ClientSecretPost, or a custom ClientAuthenticatorFunc).
+	ClientAuth ClientAuthenticator
+
 	// ClientMetadataURL is an HTTPS Client ID Metadata Document (CIMD) URL, used
 	// when no pre-registered ClientID is configured and the authorization server
 	// advertises client_id_metadata_document_supported: true.
@@ -64,8 +69,15 @@ type Options struct {
 	// Authorize handles the interactive browser/callback step for authorization_code grants.
 	Authorize AuthorizeFunc
 
+	// AllowPrivateAddresses permits non-HTTPS and private/local/link-local
+	// endpoints during discovery, registration, and token exchange (SSRF guard
+	// opt-in for local development and tests). Defaults to false.
+	AllowPrivateAddresses bool
+
 	// AllowLocalHTTP permits HTTP for loopback/localhost endpoints during discovery
-	// and token exchange (intended for local development and tests).
+	// and token exchange.
+	//
+	// Deprecated: Use AllowPrivateAddresses.
 	AllowLocalHTTP bool
 }
 
@@ -265,15 +277,20 @@ func (rt *RoundTripper) handleChallenge(ctx context.Context, requestURL, failedT
 	return tok.AccessToken, nil
 }
 
+func (rt *RoundTripper) allowPrivate() bool {
+	return rt.opts.AllowPrivateAddresses || rt.opts.AllowLocalHTTP
+}
+
 func (rt *RoundTripper) ensureDiscoveryLocked(ctx context.Context, requestURL, resourceMetadataURL string) error {
 	if rt.asMeta != nil && resourceMetadataURL == "" {
 		return nil
 	}
-	prm, err := DiscoverProtectedResourceMetadata(ctx, rt.httpClient, requestURL, resourceMetadataURL, rt.opts.AllowLocalHTTP)
+	allowPrivate := rt.allowPrivate()
+	prm, err := DiscoverProtectedResourceMetadata(ctx, rt.httpClient, requestURL, resourceMetadataURL, allowPrivate)
 	if err != nil {
 		return err
 	}
-	asMeta, err := DiscoverAuthorizationServerMetadata(ctx, rt.httpClient, prm.AuthorizationServers[0], rt.opts.AllowLocalHTTP)
+	asMeta, err := DiscoverAuthorizationServerMetadata(ctx, rt.httpClient, prm.AuthorizationServers[0], allowPrivate)
 	if err != nil {
 		return err
 	}
@@ -313,12 +330,15 @@ func (rt *RoundTripper) selectScopesLocked(ch authChallenge) []string {
 }
 
 func (rt *RoundTripper) resolveClientInfoLocked(ctx context.Context) (*ClientInfo, error) {
-	// 1. Pre-registered client credentials.
+	// 1. Pre-registered client credentials (or ClientID from PrivateKeyJWT).
 	if rt.opts.ClientID != "" {
 		return &ClientInfo{
 			ClientID:     rt.opts.ClientID,
 			ClientSecret: rt.opts.ClientSecret,
 		}, nil
+	}
+	if pkj, ok := rt.opts.ClientAuth.(*PrivateKeyJWT); ok && pkj != nil && pkj.ClientID != "" {
+		return &ClientInfo{ClientID: pkj.ClientID}, nil
 	}
 	// Previously stored client info (e.g., from an earlier DCR).
 	if info, err := rt.store.GetClientInfo(ctx); err != nil {
@@ -326,10 +346,11 @@ func (rt *RoundTripper) resolveClientInfoLocked(ctx context.Context) (*ClientInf
 	} else if info != nil && info.ClientID != "" {
 		return info, nil
 	}
+	allowPrivate := rt.allowPrivate()
 	// 2. Client ID Metadata Document (CIMD) per MCP 2025-11-25.
 	if rt.opts.ClientMetadataURL != "" && rt.asMeta.ClientIDMetadataDocumentSupported {
-		if !authutil.ValidURL(rt.opts.ClientMetadataURL, rt.opts.AllowLocalHTTP) {
-			return nil, fmt.Errorf("oauth: invalid client metadata URL %q", rt.opts.ClientMetadataURL)
+		if err := ValidateEndpointURL(rt.opts.ClientMetadataURL, allowPrivate); err != nil {
+			return nil, fmt.Errorf("oauth: invalid client metadata URL: %w", err)
 		}
 		return &ClientInfo{ClientID: rt.opts.ClientMetadataURL}, nil
 	}
@@ -339,7 +360,7 @@ func (rt *RoundTripper) resolveClientInfoLocked(ctx context.Context) (*ClientInf
 		if len(meta.RedirectURIs) == 0 && rt.opts.RedirectURL != "" {
 			meta.RedirectURIs = []string{rt.opts.RedirectURL}
 		}
-		info, err := RegisterClient(ctx, rt.httpClient, rt.asMeta.RegistrationEndpoint, &meta, rt.opts.AllowLocalHTTP)
+		info, err := RegisterClient(ctx, rt.httpClient, rt.asMeta.RegistrationEndpoint, &meta, allowPrivate)
 		if err != nil {
 			return nil, err
 		}
@@ -348,10 +369,17 @@ func (rt *RoundTripper) resolveClientInfoLocked(ctx context.Context) (*ClientInf
 		}
 		return info, nil
 	}
+	if rt.opts.ClientAuth != nil {
+		return &ClientInfo{}, nil
+	}
 	return nil, fmt.Errorf("oauth: no client credentials, CIMD, or dynamic client registration available")
 }
 
 func (rt *RoundTripper) acquireTokenLocked(ctx context.Context, scopes []string) (*oauth2.Token, error) {
+	allowPrivate := rt.allowPrivate()
+	if err := ValidateEndpointURL(rt.asMeta.TokenEndpoint, allowPrivate); err != nil {
+		return nil, fmt.Errorf("oauth: invalid token endpoint: %w", err)
+	}
 	clientInfo, err := rt.resolveClientInfoLocked(ctx)
 	if err != nil {
 		return nil, err
@@ -360,6 +388,16 @@ func (rt *RoundTripper) acquireTokenLocked(ctx context.Context, scopes []string)
 
 	switch rt.opts.GrantType {
 	case GrantTypeClientCredentials:
+		if rt.opts.ClientAuth != nil {
+			form := url.Values{"grant_type": {GrantTypeClientCredentials}}
+			if len(scopes) > 0 {
+				form.Set("scope", strings.Join(scopes, " "))
+			}
+			if rt.resource != "" {
+				form.Set("resource", rt.resource)
+			}
+			return postTokenRequest(ctx, rt.httpClient, rt.asMeta.TokenEndpoint, form, rt.opts.ClientAuth, allowPrivate)
+		}
 		cfg := clientcredentials.Config{
 			ClientID:     clientInfo.ClientID,
 			ClientSecret: clientInfo.ClientSecret,
@@ -375,8 +413,8 @@ func (rt *RoundTripper) acquireTokenLocked(ctx context.Context, scopes []string)
 		if rt.opts.Authorize == nil {
 			return nil, fmt.Errorf("oauth: Authorize callback is required for authorization_code flow")
 		}
-		if !authutil.ValidURL(rt.asMeta.AuthorizationEndpoint, rt.opts.AllowLocalHTTP) {
-			return nil, fmt.Errorf("oauth: authorization server metadata missing valid authorization_endpoint")
+		if err := ValidateEndpointURL(rt.asMeta.AuthorizationEndpoint, allowPrivate); err != nil {
+			return nil, fmt.Errorf("oauth: authorization server metadata missing valid authorization_endpoint: %w", err)
 		}
 		if !slices.Contains(rt.asMeta.CodeChallengeMethodsSupported, "S256") {
 			return nil, fmt.Errorf("oauth: authorization server does not advertise PKCE S256 support")
@@ -452,41 +490,66 @@ func (rt *RoundTripper) refreshTokenLocked(ctx context.Context, current *oauth2.
 	return refreshed, nil
 }
 
-// oauth2Context attaches rt.httpClient to ctx for golang.org/x/oauth2, injecting
-// the RFC 8707 resource parameter into token refresh requests when configured.
+// oauth2Context attaches rt.httpClient to ctx for golang.org/x/oauth2,
+// enforcing SSRF endpoint validation, injecting the RFC 8707 resource parameter
+// into token requests, and applying any configured ClientAuthenticator.
 func (rt *RoundTripper) oauth2Context(ctx context.Context) context.Context {
-	client := rt.httpClient
-	if rt.resource != "" {
+	allowPrivate := rt.allowPrivate()
+	client := guardedHTTPClient(rt.httpClient, allowPrivate)
+	if rt.resource != "" || rt.opts.ClientAuth != nil || !allowPrivate {
 		base := client.Transport
 		if base == nil {
 			base = http.DefaultTransport
 		}
 		copied := *client
-		copied.Transport = &resourceParamTransport{base: base, resource: rt.resource}
+		copied.Transport = &tokenRequestTransport{
+			base:         base,
+			resource:     rt.resource,
+			clientAuth:   rt.opts.ClientAuth,
+			allowPrivate: allowPrivate,
+		}
 		client = &copied
 	}
 	return context.WithValue(ctx, oauth2.HTTPClient, client)
 }
 
-type resourceParamTransport struct {
-	base     http.RoundTripper
-	resource string
+type tokenRequestTransport struct {
+	base         http.RoundTripper
+	resource     string
+	clientAuth   ClientAuthenticator
+	allowPrivate bool
 }
 
-func (t *resourceParamTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+func (t *tokenRequestTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if err := ValidateEndpointURL(req.URL.String(), t.allowPrivate); err != nil {
+		return nil, err
+	}
 	if req.Method == http.MethodPost && req.Body != nil && strings.HasPrefix(req.Header.Get("Content-Type"), "application/x-www-form-urlencoded") {
 		raw, err := io.ReadAll(req.Body)
 		req.Body.Close()
 		if err != nil {
 			return nil, err
 		}
-		if vals, err := url.ParseQuery(string(raw)); err == nil && vals.Get("resource") == "" {
-			vals.Set("resource", t.resource)
-			encoded := vals.Encode()
+		vals, err := url.ParseQuery(string(raw))
+		if err == nil {
+			modified := false
+			if t.resource != "" && vals.Get("resource") == "" {
+				vals.Set("resource", t.resource)
+				modified = true
+			}
 			cloned := req.Clone(req.Context())
-			cloned.Body = io.NopCloser(strings.NewReader(encoded))
-			cloned.ContentLength = int64(len(encoded))
-			return t.base.RoundTrip(cloned)
+			if t.clientAuth != nil {
+				if err := t.clientAuth.AuthenticateClient(req.Context(), req.URL.String(), vals, cloned.Header); err != nil {
+					return nil, err
+				}
+				modified = true
+			}
+			if modified {
+				encoded := vals.Encode()
+				cloned.Body = io.NopCloser(strings.NewReader(encoded))
+				cloned.ContentLength = int64(len(encoded))
+				return t.base.RoundTrip(cloned)
+			}
 		}
 		cloned := req.Clone(req.Context())
 		cloned.Body = io.NopCloser(bytes.NewReader(raw))

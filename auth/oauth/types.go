@@ -2,16 +2,82 @@ package oauth
 
 import (
 	"context"
+	"encoding/base64"
+	"fmt"
+	"net/http"
+	"net/url"
 	"sync"
 
 	"golang.org/x/oauth2"
 )
 
-// Grant types supported by RoundTripper.
+// Grant types supported by the oauth package.
 const (
 	GrantTypeAuthorizationCode = "authorization_code"
 	GrantTypeClientCredentials = "client_credentials"
+	GrantTypeJWTBearer         = "urn:ietf:params:oauth:grant-type:jwt-bearer"
+	GrantTypeTokenExchange     = "urn:ietf:params:oauth:grant-type:token-exchange"
 )
+
+// RFC 7523 client assertion type URNs.
+const (
+	ClientAssertionTypeJWTBearer = "urn:ietf:params:oauth:client-assertion-type:jwt-bearer"
+)
+
+// RFC 8693 / Enterprise-Managed Authorization token type URNs.
+const (
+	TokenTypeAccessToken  = "urn:ietf:params:oauth:token-type:access_token"
+	TokenTypeRefreshToken = "urn:ietf:params:oauth:token-type:refresh_token"
+	TokenTypeIDToken      = "urn:ietf:params:oauth:token-type:id_token"
+	TokenTypeJWT          = "urn:ietf:params:oauth:token-type:jwt"
+	TokenTypeIDJAG        = "urn:ietf:params:oauth:token-type:id-jag"
+)
+
+// ClientAuthenticator authenticates an OAuth 2.0 client on a token endpoint
+// request by mutating form parameters and/or HTTP headers (for example,
+// setting Authorization Basic headers or RFC 7523 client_assertion parameters).
+type ClientAuthenticator interface {
+	AuthenticateClient(ctx context.Context, tokenEndpoint string, form url.Values, headers http.Header) error
+}
+
+// ClientAuthenticatorFunc adapts a function to the ClientAuthenticator interface.
+type ClientAuthenticatorFunc func(ctx context.Context, tokenEndpoint string, form url.Values, headers http.Header) error
+
+// AuthenticateClient calls f(ctx, tokenEndpoint, form, headers).
+func (f ClientAuthenticatorFunc) AuthenticateClient(ctx context.Context, tokenEndpoint string, form url.Values, headers http.Header) error {
+	return f(ctx, tokenEndpoint, form, headers)
+}
+
+// ClientSecretBasic returns a ClientAuthenticator that authenticates using
+// HTTP Basic authentication (client_secret_basic) per RFC 6749 §2.3.1.
+func ClientSecretBasic(clientID, clientSecret string) ClientAuthenticator {
+	return ClientAuthenticatorFunc(func(_ context.Context, _ string, form url.Values, headers http.Header) error {
+		if clientID == "" {
+			return fmt.Errorf("oauth: client_id is required for client_secret_basic")
+		}
+		encoded := base64.StdEncoding.EncodeToString([]byte(url.QueryEscape(clientID) + ":" + url.QueryEscape(clientSecret)))
+		headers.Set("Authorization", "Basic "+encoded)
+		form.Del("client_id")
+		form.Del("client_secret")
+		return nil
+	})
+}
+
+// ClientSecretPost returns a ClientAuthenticator that authenticates using
+// form body parameters (client_secret_post) per RFC 6749 §2.3.1.
+func ClientSecretPost(clientID, clientSecret string) ClientAuthenticator {
+	return ClientAuthenticatorFunc(func(_ context.Context, _ string, form url.Values, headers http.Header) error {
+		if clientID == "" {
+			return fmt.Errorf("oauth: client_id is required for client_secret_post")
+		}
+		headers.Del("Authorization")
+		form.Set("client_id", clientID)
+		if clientSecret != "" {
+			form.Set("client_secret", clientSecret)
+		}
+		return nil
+	})
+}
 
 // ClientMetadata describes OAuth 2.0 client metadata for RFC 7591 Dynamic
 // Client Registration or Client ID Metadata Documents (CIMD).
