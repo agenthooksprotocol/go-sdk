@@ -120,6 +120,9 @@ type AuthorizationServerMetadata struct {
 	TokenEndpointAuthMethodsSupported []string `json:"token_endpoint_auth_methods_supported,omitempty"`
 	CodeChallengeMethodsSupported     []string `json:"code_challenge_methods_supported,omitempty"`
 	ClientIDMetadataDocumentSupported bool     `json:"client_id_metadata_document_supported,omitempty"`
+
+	// AuthorizationResponseISSParameterSupported distinguishes an omitted RFC 9207 declaration from false.
+	AuthorizationResponseISSParameterSupported *bool `json:"authorization_response_iss_parameter_supported,omitempty"`
 }
 
 // TokenStore persists OAuth tokens and dynamically registered client credentials.
