@@ -707,18 +707,14 @@ func postTokenRequest(ctx context.Context, client *http.Client, tokenURL string,
 	if err != nil {
 		return nil, err
 	}
-	if resp.StatusCode != http.StatusOK {
-		var errResp struct {
-			Error       string `json:"error"`
-			Description string `json:"error_description"`
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		var failure struct {
+			Code string `json:"error"`
 		}
-		if json.Unmarshal(body, &errResp) == nil && errResp.Error != "" {
-			if errResp.Description != "" {
-				return nil, fmt.Errorf("oauth: token endpoint returned %d (%s: %s)", resp.StatusCode, errResp.Error, errResp.Description)
-			}
-			return nil, fmt.Errorf("oauth: token endpoint returned %d (%s)", resp.StatusCode, errResp.Error)
+		if json.Unmarshal(body, &failure) != nil {
+			failure.Code = ""
 		}
-		return nil, fmt.Errorf("oauth: token endpoint returned status %d", resp.StatusCode)
+		return nil, endpointError(resp, failure.Code, false)
 	}
 
 	var raw map[string]any
@@ -727,6 +723,7 @@ func postTokenRequest(ctx context.Context, client *http.Client, tokenURL string,
 	}
 
 	var parsed struct {
+		ErrorCode    string  `json:"error"`
 		AccessToken  string  `json:"access_token"`
 		TokenType    string  `json:"token_type"`
 		RefreshToken string  `json:"refresh_token"`
@@ -734,6 +731,9 @@ func postTokenRequest(ctx context.Context, client *http.Client, tokenURL string,
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		return nil, fmt.Errorf("oauth: decode token response: %w", err)
+	}
+	if parsed.ErrorCode != "" {
+		return nil, endpointError(resp, parsed.ErrorCode, false)
 	}
 	if parsed.AccessToken == "" {
 		return nil, fmt.Errorf("oauth: token endpoint response missing access_token")

@@ -2,6 +2,7 @@ package oauth
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -25,6 +26,20 @@ import (
 // state, and RFC 8707 resource indicator) and returns the authorization code
 // and state returned to the redirect URI.
 type AuthorizeFunc func(ctx context.Context, authURL string) (code, state string, err error)
+
+type authorizationIssuer struct {
+	issuer   string
+	required bool
+}
+
+// AuthorizationResponseIssuer returns the selected issuer and whether the
+// server advertises RFC 9207 in an AuthorizeFunc context. Reject callbacks
+// missing a required iss or carrying a different issuer. Outside AuthorizeFunc
+// the issuer is empty.
+func AuthorizationResponseIssuer(ctx context.Context) (issuer string, required bool) {
+	selected, _ := ctx.Value(authorizationIssuer{}).(authorizationIssuer)
+	return selected.issuer, selected.required
+}
 
 // Options configures an MCP-aligned OAuth 2.1 RoundTripper.
 type Options struct {
@@ -234,7 +249,10 @@ func (rt *RoundTripper) cachedOrRefreshedToken(ctx context.Context) (string, err
 	}
 	if tok.RefreshToken != "" && rt.asMeta != nil {
 		refreshed, err := rt.refreshTokenLocked(ctx, tok)
-		if err == nil && refreshed != nil && refreshed.Valid() {
+		if err != nil {
+			return "", err
+		}
+		if refreshed.Valid() {
 			return refreshed.AccessToken, nil
 		}
 	}
@@ -259,9 +277,11 @@ func (rt *RoundTripper) handleChallenge(ctx context.Context, requestURL, failedT
 	// On 401 (not 403 insufficient_scope), try refreshing first if we have a refresh token.
 	if ch.statusCode == http.StatusUnauthorized {
 		if current, err := rt.store.GetTokens(ctx); err == nil && current != nil && current.RefreshToken != "" {
-			if refreshed, err := rt.refreshTokenLocked(ctx, current); err == nil && refreshed != nil && refreshed.AccessToken != "" {
-				return refreshed.AccessToken, nil
+			refreshed, err := rt.refreshTokenLocked(ctx, current)
+			if err != nil {
+				return "", err
 			}
+			return refreshed.AccessToken, nil
 		}
 	}
 
@@ -294,15 +314,13 @@ func (rt *RoundTripper) ensureDiscoveryLocked(ctx context.Context, requestURL, r
 	if err != nil {
 		return err
 	}
+	resource, err := resourceIndicator(cmp.Or(rt.opts.Resource, prm.Resource, requestURL))
+	if err != nil {
+		return err
+	}
 	rt.prm = prm
 	rt.asMeta = asMeta
-	if rt.opts.Resource != "" {
-		rt.resource = rt.opts.Resource
-	} else if prm.Resource != "" {
-		rt.resource = prm.Resource
-	} else {
-		rt.resource = canonicalResourceURL(requestURL)
-	}
+	rt.resource = resource
 	return nil
 }
 
@@ -384,7 +402,7 @@ func (rt *RoundTripper) acquireTokenLocked(ctx context.Context, scopes []string)
 	if err != nil {
 		return nil, err
 	}
-	oauthCtx := rt.oauth2Context(ctx)
+	oauthCtx := rt.oauth2Context(ctx, rt.resource)
 
 	switch rt.opts.GrantType {
 	case GrantTypeClientCredentials:
@@ -399,6 +417,7 @@ func (rt *RoundTripper) acquireTokenLocked(ctx context.Context, scopes []string)
 			return postTokenRequest(ctx, rt.httpClient, rt.asMeta.TokenEndpoint, form, rt.opts.ClientAuth, allowPrivate)
 		}
 		cfg := clientcredentials.Config{
+			AuthStyle:    tokenAuthStyle(clientInfo, rt.asMeta),
 			ClientID:     clientInfo.ClientID,
 			ClientSecret: clientInfo.ClientSecret,
 			TokenURL:     rt.asMeta.TokenEndpoint,
@@ -407,7 +426,8 @@ func (rt *RoundTripper) acquireTokenLocked(ctx context.Context, scopes []string)
 		if rt.resource != "" {
 			cfg.EndpointParams = url.Values{"resource": {rt.resource}}
 		}
-		return cfg.Token(oauthCtx)
+		token, err := cfg.Token(oauthCtx)
+		return token, tokenError(err, false)
 
 	case GrantTypeAuthorizationCode:
 		if rt.opts.Authorize == nil {
@@ -416,7 +436,7 @@ func (rt *RoundTripper) acquireTokenLocked(ctx context.Context, scopes []string)
 		if err := ValidateEndpointURL(rt.asMeta.AuthorizationEndpoint, allowPrivate); err != nil {
 			return nil, fmt.Errorf("oauth: authorization server metadata missing valid authorization_endpoint: %w", err)
 		}
-		if !slices.Contains(rt.asMeta.CodeChallengeMethodsSupported, "S256") {
+		if methods := rt.asMeta.CodeChallengeMethodsSupported; methods != nil && !slices.Contains(methods, "S256") {
 			return nil, fmt.Errorf("oauth: authorization server does not advertise PKCE S256 support")
 		}
 		if rt.opts.RedirectURL != "" {
@@ -430,8 +450,9 @@ func (rt *RoundTripper) acquireTokenLocked(ctx context.Context, scopes []string)
 			RedirectURL:  rt.opts.RedirectURL,
 			Scopes:       scopes,
 			Endpoint: oauth2.Endpoint{
-				AuthURL:  rt.asMeta.AuthorizationEndpoint,
-				TokenURL: rt.asMeta.TokenEndpoint,
+				AuthStyle: tokenAuthStyle(clientInfo, rt.asMeta),
+				AuthURL:   rt.asMeta.AuthorizationEndpoint,
+				TokenURL:  rt.asMeta.TokenEndpoint,
 			},
 		}
 		verifier := oauth2.GenerateVerifier()
@@ -446,7 +467,9 @@ func (rt *RoundTripper) acquireTokenLocked(ctx context.Context, scopes []string)
 			exchangeOpts = append(exchangeOpts, oauth2.SetAuthURLParam("resource", rt.resource))
 		}
 		authURL := cfg.AuthCodeURL(state, authOpts...)
-		code, returnedState, err := rt.opts.Authorize(ctx, authURL)
+		supported := rt.asMeta.AuthorizationResponseISSParameterSupported
+		selected := authorizationIssuer{issuer: rt.asMeta.Issuer, required: supported != nil && *supported}
+		code, returnedState, err := rt.opts.Authorize(context.WithValue(ctx, authorizationIssuer{}, selected), authURL)
 		if err != nil {
 			return nil, err
 		}
@@ -456,7 +479,8 @@ func (rt *RoundTripper) acquireTokenLocked(ctx context.Context, scopes []string)
 		if code == "" {
 			return nil, fmt.Errorf("oauth: empty authorization code")
 		}
-		return cfg.Exchange(oauthCtx, code, exchangeOpts...)
+		token, err := cfg.Exchange(oauthCtx, code, exchangeOpts...)
+		return token, tokenError(err, false)
 
 	default:
 		return nil, fmt.Errorf("oauth: unsupported grant type %q", rt.opts.GrantType)
@@ -468,19 +492,7 @@ func (rt *RoundTripper) refreshTokenLocked(ctx context.Context, current *oauth2.
 	if err != nil {
 		return nil, err
 	}
-	cfg := oauth2.Config{
-		ClientID:     clientInfo.ClientID,
-		ClientSecret: clientInfo.ClientSecret,
-		Endpoint: oauth2.Endpoint{
-			AuthURL:  rt.asMeta.AuthorizationEndpoint,
-			TokenURL: rt.asMeta.TokenEndpoint,
-		},
-	}
-	// Force refresh by zeroing AccessToken on a copy passed to oauth2.Config.TokenSource.
-	expired := *current
-	expired.AccessToken = ""
-	oauthCtx := rt.oauth2Context(ctx)
-	refreshed, err := cfg.TokenSource(oauthCtx, &expired).Token()
+	refreshed, err := rt.exchangeRefresh(ctx, rt.asMeta, rt.resource, clientInfo, current.RefreshToken)
 	if err != nil {
 		return nil, err
 	}
@@ -490,13 +502,34 @@ func (rt *RoundTripper) refreshTokenLocked(ctx context.Context, current *oauth2.
 	return refreshed, nil
 }
 
+// Pin one style: x/oauth2 auto-detection retries failed requests, including
+// throttled requests and one-use authorization codes or rotating grants.
+func tokenAuthStyle(client *ClientInfo, meta *AuthorizationServerMetadata) oauth2.AuthStyle {
+	methods := meta.TokenEndpointAuthMethodsSupported
+	if client.ClientSecret == "" || (slices.Contains(methods, "client_secret_post") && !slices.Contains(methods, "client_secret_basic")) {
+		return oauth2.AuthStyleInParams
+	}
+	return oauth2.AuthStyleInHeader
+}
+
+func (rt *RoundTripper) exchangeRefresh(ctx context.Context, meta *AuthorizationServerMetadata, resource string, client *ClientInfo, refreshToken string) (*oauth2.Token, error) {
+	cfg := oauth2.Config{
+		ClientID:     client.ClientID,
+		ClientSecret: client.ClientSecret,
+		Endpoint:     oauth2.Endpoint{TokenURL: meta.TokenEndpoint, AuthStyle: tokenAuthStyle(client, meta)},
+	}
+	current := &oauth2.Token{RefreshToken: refreshToken}
+	refreshed, err := cfg.TokenSource(rt.oauth2Context(ctx, resource), current).Token()
+	return refreshed, tokenError(err, true)
+}
+
 // oauth2Context attaches rt.httpClient to ctx for golang.org/x/oauth2,
 // enforcing SSRF endpoint validation, injecting the RFC 8707 resource parameter
 // into token requests, and applying any configured ClientAuthenticator.
-func (rt *RoundTripper) oauth2Context(ctx context.Context) context.Context {
+func (rt *RoundTripper) oauth2Context(ctx context.Context, resource string) context.Context {
 	allowPrivate := rt.allowPrivate()
 	client := guardedHTTPClient(rt.httpClient, allowPrivate)
-	if rt.resource != "" || rt.opts.ClientAuth != nil || !allowPrivate {
+	if resource != "" || rt.opts.ClientAuth != nil || !allowPrivate {
 		base := client.Transport
 		if base == nil {
 			base = http.DefaultTransport
@@ -504,7 +537,7 @@ func (rt *RoundTripper) oauth2Context(ctx context.Context) context.Context {
 		copied := *client
 		copied.Transport = &tokenRequestTransport{
 			base:         base,
-			resource:     rt.resource,
+			resource:     resource,
 			clientAuth:   rt.opts.ClientAuth,
 			allowPrivate: allowPrivate,
 		}
@@ -581,15 +614,13 @@ func ValidateRedirectURL(raw string) error {
 	return fmt.Errorf("oauth: redirect URL %q must use https or loopback http (127.0.0.1, [::1], localhost)", raw)
 }
 
-func canonicalResourceURL(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return raw
+// RFC 8707 audiences may be compared literally, including query and port.
+func resourceIndicator(raw string) (string, error) {
+	resource, _, _ := strings.Cut(raw, "#")
+	if resource == "" || strings.IndexFunc(resource, func(r rune) bool { return r <= ' ' || r == 127 }) >= 0 {
+		return "", fmt.Errorf("oauth: invalid resource URI")
 	}
-	u.RawQuery = ""
-	u.ForceQuery = false
-	u.Fragment = ""
-	return u.String()
+	return resource, nil
 }
 
 func randomState() (string, error) {

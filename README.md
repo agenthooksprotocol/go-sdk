@@ -692,13 +692,22 @@ configuration, unsupported binding, unavailable credentials, interaction require
 access denied, rejected refresh, failed discovery, untrusted destination and
 provider failure; they are SDK outcomes, not protocol wire fields.
 
-For managed PKCE and client credentials, use the optional
-[`auth/oauth` provider](auth/oauth/README.md). Supply host-controlled network/trust
-policy, coordinated credential storage and token validation, then use
-`Prepare`/`Complete` for consent without implicit browsers, listeners or workers.
-The adapter implements protected-resource discovery and resource-bound refresh
-using `golang.org/x/oauth2`. Core auth/client packages do not import the optional
-subpackage; its dependency remains in the shared Go module manifest.
+For OAuth HTTP requests, configure [`oauth.NewClient`](auth/oauth/client.go)
+with `Options.Resource` set to the exact audience and `Authorize` for browser
+login. The host handles the callback. In `Authorize`, call
+`oauth.AuthorizationResponseIssuer(ctx)` to get the selected issuer and whether
+`iss` is required. Reject a missing required issuer or any mismatched issuer. For a token failure,
+inspect `*oauth.TokenEndpointError` with `errors.As` before returning the error
+through the provider boundary. Use `auth.Classify(err).Recovery()` and the raw
+`RetryAfter` header to schedule retries. A rejected refresh requires a new login.
+
+If multiple deliveries share a rotating grant, use a separate
+[`RoundTripper.StartRefresh`](auth/oauth/refresh.go) with explicit client
+credentials and a deadline on the host session. Keep one task per leased grant.
+In the publication callback, atomically check the lease and deadline before
+saving the replacement. Canceling `task.Wait(deliveryCtx)` ends that wait only;
+after success, reload the active grant. Call `task.Shutdown()` on session close.
+Do not also give that grant to the HTTP client's automatic refresh path.
 
 Content selection does not grant access. `client.ContentOptions` supplies
 receiver-scoped disclosure decisions and host-owned content resolution.
