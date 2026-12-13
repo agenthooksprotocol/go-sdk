@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.18.0](https://github.com/agenthooksprotocol/go-sdk/compare/v0.17.0...v0.18.0) (2026-12-13)
+
+
+### ⚠ BREAKING CHANGES
+
+* **oauth:** expose token failures and support host-owned refresh ([#64](https://github.com/agenthooksprotocol/go-sdk/issues/64))
+
+### Features
+
+* **oauth:** expose token failures and support host-owned refresh ([#64](https://github.com/agenthooksprotocol/go-sdk/issues/64)) ([c28fec4](https://github.com/agenthooksprotocol/go-sdk/commit/c28fec45a819044ec624de1cc4949cfcd03068b0))
+
 ## [0.17.0](https://github.com/agenthooksprotocol/go-sdk/compare/v0.16.0...v0.17.0) (2026-12-12)
 
 
